@@ -1,0 +1,16 @@
+# 忽略数据和结果文件夹
+data/
+dataset/
+result/
+model/
+yolov3/
+
+# 忽略 Python 缓存文件
+__pycache_/
+*.pyc
+
+# 忽略 IDE 配置文件夹
+.idea/
+.vscode/
+
+
