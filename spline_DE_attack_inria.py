@@ -7,12 +7,37 @@ from PIL import Image
 from torchvision import transforms
 import xml.etree.ElementTree as ET
 from itertools import chain
-from DE import DifferentialEvolutionAlgorithm
+from DE_temp import DE_ShapeStage, DE_PatternStage, _infer_prob_for_bbox_from_uint8  
 from yolov5.detect_infrared import load_infrared_model, detect_infrared
+import csv
+
+def log_attack_result(csv_path, image_name, target_id, p0, p_shape, p_final, gens_shape, gens_colour, note=""):
+    delta_shape = (p_shape - p0) / max(p0, 1e-6) * 100
+    delta_total = (p_final - p0) / max(p0, 1e-6) * 100
+    delta_colour = (p_final - p_shape) / max(p_shape, 1e-6) * 100 if p_shape > 0 else float('nan')
+
+    # 同时判断文件存在且非空
+    file_exists = os.path.isfile(csv_path) and os.path.getsize(csv_path) > 0
+
+    with open(csv_path, mode='a', newline='') as f:
+        writer = csv.writer(f)
+        if not file_exists:
+            writer.writerow([
+                "image_name", "target_id", "p0", "p_shape", "p_final",
+                "Δp_shape(%)", "Δp_total(%)", "Δp_colour(%)",
+                "gens_shape", "gens_colour", "note"
+            ])
+        writer.writerow([
+            image_name, target_id, p0, p_shape, p_final,
+            delta_shape, delta_total, delta_colour,
+            gens_shape, gens_colour, note
+        ])
+
 
 # -------- 参数设置 --------
 image_dir = r'D:\temp\Naturalistic-Patch\Train\JPEGImages'
 annotation_dir = r'D:\temp\Naturalistic-Patch\Train\Annotations'
+csv_path = r'D:\Python\attack\Cross-modal_Patch_Attack\result\INRIA\attack_results.csv'
 trans = transforms.Compose([transforms.ToTensor()])
 
 def numerical_sort(value):
@@ -60,7 +85,7 @@ def get_state(bbox):
     a = 12     # 锚点数量
     bbox_width = bbox[2] - bbox[0]
     bbox_height = bbox[3] - bbox[1]
-    e = int(min(bbox_width, bbox_height) * 0.20)
+    e = int(min(bbox_width, bbox_height) * 0.22)
     # e = 10
 
     eq_points = []
@@ -121,16 +146,17 @@ if __name__ == "__main__":
 
         bboxes = load_bbox_from_voc_xml(xml_path)
         print(f"检测到 {len(bboxes)} 个目标")
-
         if len(bboxes) == 0:
             print(f"未检测到目标: {img_path}")
             continue
 
         infrared_sample = Image.open(img_full_path)
         infrared_input = trans(infrared_sample)
-        infrared_ori = torch.stack([infrared_input])
-        infrared_det = F.interpolate(infrared_ori, (1280, 1280), mode='bilinear', align_corners=False)
+        infrared_ori = torch.stack([infrared_input])  # (1,3,H,W)
         H, W = infrared_sample.size[1], infrared_sample.size[0]
+
+        # 准备 uint8 原图用于 bbox 评估
+        ori_uint8 = (infrared_ori[0].cpu().numpy() * 255).astype(np.uint8).transpose(1, 2, 0)
 
         for target_id, bbox in enumerate(bboxes):
             print(f"  ▶ 目标 {target_id}: BBox = {bbox}")
@@ -140,17 +166,18 @@ if __name__ == "__main__":
 
             points = list(chain.from_iterable(state[0])) + list(chain.from_iterable(state[1]))
 
-            # 计算当前目标的原始检测置信度
-            bbox_rescaled = [
-                int(bbox[0] * 1280 / W),
-                int(bbox[1] * 1280 / H),
-                int(bbox[2] * 1280 / W),
-                int(bbox[3] * 1280 / H)
-            ]
-            _, prob_ori_infrared = detect_infrared(threat_infrared_model, infrared_det)
-            print(f"    初始红外检测置信度: {prob_ori_infrared:.4f}")
+            # —— 按 bbox 评估初始置信度（pad_ratio=0.30 更稳）——
+            p0 = _infer_prob_for_bbox_from_uint8(ori_uint8, threat_infrared_model, bbox, pad_ratio=0.30)
+            print(f"    初始检测置信度(bbox): {p0:.4f}")
 
-            dea = DifferentialEvolutionAlgorithm(
+            # 若本就未检出 / 极低，跳过该目标（避免百分比“炸裂”与无意义优化）
+            P0_MIN = 1e-3
+            if p0 < P0_MIN:
+                print("    跳过：该目标在 bbox 裁剪下未检出(p0≈0),不纳入两阶段优化与统计。")
+                continue
+
+            # ================== 1) 形状优化阶段 ==================
+            shape_stage = DE_ShapeStage(
                 sizepop=10,
                 vardim=48,
                 points=points,
@@ -159,14 +186,58 @@ if __name__ == "__main__":
                 region=[y_head, y_leg, x_left, x_right],
                 infrared_ori=infrared_ori,
                 threat_infrared_model=threat_infrared_model,
-                prob_ori_infrared=prob_ori_infrared,
+                prob_ori_infrared=p0,                         # p0（bbox 口径）
                 img_name=f"{img_path[:-4]}_target{target_id}",
-                MAXGEN=3,
+                MAXGEN=3,                                    # 放宽代数，由早停控制
                 params=[1, 0.6],
                 h=H,
-                w=W
+                w=W,
+                target_bbox=bbox,
+                # 形状阶段：为颜色阶段留空间
+                shape_drop_cap=0.50,  # 下降到 50% 即可早停
+                min_gens=5,
+                patience=3,
+                eps_drop=0.01,
+                check_every=1
             )
-            print("    开始差分进化优化...")
-            dea.solve()
-            dea.printResult(file_number=f"{img_path[:-4]}_target{target_id}")
-            print("    攻击完成，结果已保存。")
+            mask = shape_stage.solve_and_save_mask()
+            p_after_shape = shape_stage.shape_prob  # 形状阶段后的 p1（bbox）
+
+            # 形状阶段实际迭代代数（t 是从 0 起算）
+            gens_shape = int(shape_stage.de.t + 1)
+
+            # ================== 2) 颜色（Pattern）阶段 ==================
+            pattern_stage = DE_PatternStage(
+                mask=mask,
+                infrared_ori=infrared_ori,
+                threat_infrared_model=threat_infrared_model,
+                prob_ori_infrared=p_after_shape,               # 基线 = 形状后的 p1
+                img_name=f"{img_path[:-4]}_target{target_id}",
+                h=H,
+                w=W,
+                maxgen=12,
+                sizepop=20,
+                target_bbox=bbox,
+                base_img_uint8=getattr(shape_stage, "shape_effect_uint8", None)  # ★ 方案 B：用形状效果图作底图
+            )
+            pattern_stage.p0_full = p0                         # 供日志打印 Δp_total
+            pattern_stage.solve()
+
+            # 颜色阶段最终置信度（若“单调保真”未改进可能为 None）
+            p_final = getattr(pattern_stage, "p_final_bbox", None)
+
+            # 颜色阶段实际代数：用 trace 里非零的 best fitness 数量估算
+            gens_colour = int(getattr(pattern_stage, "effective_gens", 0)) or int(np.count_nonzero(pattern_stage.trace[:, 0]))
+
+            # 记录到 CSV（请确保你已在文件顶部定义了 log_attack_result 函数）
+            log_attack_result(
+                csv_path=csv_path,
+                image_name=img_path,
+                target_id=target_id,
+                p0=p0,
+                p_shape=p_after_shape,
+                p_final=(p_final if p_final is not None else p_after_shape),  # 若无改进，用 p_shape 兜底
+                gens_shape=gens_shape,
+                gens_colour=gens_colour,
+                note=("" if p_final is not None else "colour no improvement; kept shape-only")
+            )

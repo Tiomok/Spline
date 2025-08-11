@@ -4,6 +4,7 @@ import os
 import sys
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
+import numpy as np
 
 FILE = Path(__file__).resolve()
 ROOT = FILE.parents[0]  # YOLOv5 root directory
@@ -17,14 +18,18 @@ from yolov5.utils.dataloaders import IMG_FORMATS, VID_FORMATS, LoadImages, LoadS
 from yolov5.utils.general import (LOGGER, Profile, check_file, check_img_size, check_imshow, check_requirements, colorstr, cv2,
                            increment_path, non_max_suppression, print_args, scale_boxes, strip_optimizer, xyxy2xywh)
 from yolov5.utils.torch_utils import select_device, smart_inference_mode
+from yolov5.utils.augmentations import letterbox  # ← 关键
 
 import torch
 device = torch.device(0)
 
-inputsize = [1280,1280]
+# inputsize = [640,640]
+INPUT_SZ = 640
+CONF_THRES = 0.25
+IOU_THRES  = 0.45
 def load_infrared_model():
     # weights = r"D:\Python\attack\Cross-modal_Patch_Attack\model\visible_best.pt"
-    weights =r"yolov5\yolov5x6.pt"
+    weights =r"D:\MyWork\Python_project\DL\yolov\Cross-modal_Patch_Attack-main\Cross-modal_Patch_Attack-main\yolov5\runs\train\inria-yolov5s2\weights\best.pt"
     # 模型位置
     device = select_device(0)
     model = DetectMultiBackend(weights, device=device, dnn=False, data="", fp16=False)
@@ -33,48 +38,45 @@ def load_infrared_model():
 
 
 
-def detect_infrared(model,img):
-    person_label_id = 0
-    # img = transform(img).unsqueeze(0)
+@torch.no_grad()
+def detect_infrared(model, img_tensor_bchw):
+    """
+    输入: img_tensor_bchw: (1,3,H,W) float32, 0~1, RGB
+    输出: (best_bbox_xyxy, best_conf) 或 (None, 0)
+    """
+    device = model.device
+    stride = int(model.stride) if hasattr(model, 'stride') else 32
+    imgsz  = check_img_size(INPUT_SZ, s=stride)
 
-    # img = torch.from_numpy(img).to(model.device)
-    # img = img.half() if model.fp16 else img.float()  #g uint8 to fp16/32
-    # img /= 255  # 0 - 255 to 0.0 - 1.0
+    # 把 (1,3,H,W) 转回 numpy HWC 做 letterbox（也可以直接对单张 PIL/ndarray 调用）
+    img_np = (img_tensor_bchw[0].cpu().numpy().transpose(1, 2, 0) * 255).astype('uint8')  # HWC, uint8
+    # letterbox 到 imgsz，保持比例
+    lb, ratio, (dw, dh) = letterbox(img_np, new_shape=imgsz, stride=stride, auto=True)
+    lb = lb[:, :, ::-1]  # BGR->RGB or RGB->BGR? DetectMultiBackend内部期望RGB，这里确保一致
+    lb = lb.transpose(2, 0, 1)  # HWC->CHW
+    lb = np.ascontiguousarray(lb)
 
-    if len(img.shape) == 3:
-            img = img[None]  # expand for batch dim
-    H = len(img[0][0])
-    W = len(img[0][0][0])
-    # img = nn.functional.interpolate(img, (inputsize[0], inputsize[1]), mode='bilinear', align_corners=False)
-    # img = img.half() if model.fp16 else img.float()
-    img = img.cuda()
-    pred = model(img,augment=False,visualize=False)
+    im = torch.from_numpy(lb).to(device).float() / 255.0  # 0~1
+    im = im.unsqueeze(0)  # (1,3,sz,sz)
 
-    conf_thres=0.2 # confidence threshold
-    iou_thres=0.35
-    t=0.4
-    pred = non_max_suppression(pred, conf_thres, iou_thres, None, False, max_det=1000)
+    pred = model(im, augment=False, visualize=False)
+    pred = non_max_suppression(pred, CONF_THRES, IOU_THRES, classes=None, agnostic=False, max_det=1000)
 
-    # print(pred)
-    if len(pred[0]) == 0:
-        return None,0
-    person_detections = [d for d in pred[0] if int(d[5]) == person_label_id]
-    # print("person_detections:{}".format(person_detections))
-    if len(person_detections) == 0:
-        return None, 0
+    det = pred[0]
+    if det is None or len(det) == 0:
+        return None, 0.0
 
-    best_detection = max(person_detections, key=lambda x: x[4])
-    # print("best_detection:{}".format(best_detection))
+    # 只保留 person 类（假设是 0）
+    person = det[det[:, 5] == 0]
+    if person is None or len(person) == 0:
+        return None, 0.0
 
-    left = max(int(best_detection[0].item()),0)
-    up = max(int(best_detection[1].item()),0)
-    right = min(int(best_detection[2].item()),inputsize[0])
-    below = min(int(best_detection[3].item()),inputsize[1])
-    left = int(left*W/inputsize[0])
-    up = int(up*H/inputsize[1])
-    right = int(right*W/inputsize[0])
-    below = int(below*H/inputsize[1])
-    return [left,up,right,below],best_detection[4].clone().detach()
+    # 取最高置信度
+    best = person[person[:, 4].argmax()]
+    # 不需要反变换坐标时，直接返回置信度即可
+    bbox_xyxy = best[:4].tolist()
+    conf = float(best[4].item())
+    return bbox_xyxy, conf
 
 
 def process_images_in_batch(model, input_dir, output_dir,excel_output_path):
@@ -160,62 +162,3 @@ if __name__ == '__main__':
     excel_output_path_attack =r"D:\Python\attack\Cross-modal_Patch_Attack\result\finalNir\物理实验结果\鲁棒性对比实验-角度\检测结果.xlsx"
     process_images_in_batch(model, input_dir, output_dir_attack,excel_output_path_attack)
 
-    #以下测试用代码，忽略，原代码已封装成函数
-    # process_images_in_batch(model,input_dir,output_dir,excel_output_path)
-
-    # 读取测试图像
-    # img_path = r"D:\Python\attack\Cross-modal_Patch_Attack\dataset\Nir\426.jpg"
-    # # img_path = r"D:\Python\attack\Cross-modal_Patch_Attack\dataset\attack_infrared_02\01.png"
-    # img = Image.open(img_path)
-
-    # # 图像预处理
-    # input_size = (1280,1280)  # YOLOv5x6 默认输入尺寸为1280x1280
-    # transform = transforms.Compose([
-    #     transforms.Resize(input_size),
-    #     transforms.ToTensor(),
-    # ])
-    #
-    # img_tensor = transform(img).unsqueeze(0)  # 增加批次维度
-    # try:
-    #     bbox, confidence = detect_infrared(model, img_tensor)
-    #
-    #     # 打印检测结果
-    #     if bbox is not None:
-    #         print(f"Detected person with confidence {confidence:.4f}")
-    #
-    #         orig_bbox = [
-    #             int(bbox[0] * 1920 / 1280),
-    #             int(bbox[1] * 1080 / 1280),
-    #             int(bbox[2] * 1920 / 1280),
-    #             int(bbox[3] * 1080 / 1280)
-    #         ]
-    #         print(f"Bounding box: {bbox}")
-    #         # 在原始图像上绘制边框
-    #         draw = ImageDraw.Draw(img)
-    #
-    #         draw.rectangle(orig_bbox, outline="red", width=3)
-    #
-    #         # 绘制置信度数字
-    #         try:
-    #             # 尝试加载内置字体
-    #             font = ImageFont.truetype("arial.ttf", 50)
-    #         except IOError:
-    #             # 如果加载失败，则使用默认字体
-    #             font = ImageFont.load_default()
-    #
-    #         text = f"{confidence:.4f}"
-    #         text_size = draw.textsize(text, font=font)
-    #         text_position = (orig_bbox[0]+5, orig_bbox[1]+5)
-    #
-    #         # 绘制置信度文本，加粗显示
-    #         draw.text(text_position, text, font=font, fill="red")
-    #         # 显示图像
-    #         img.show()
-    #         # 保存带有边框的图像
-    #         output_img_path = fr"D:\Python\attack\Cross-modal_Patch_Attack\result\finalNir\1\{img}.jpg"
-    #         img.save(output_img_path)
-    #         print(f"带有边框的图像已保存到 {output_img_path}")
-    #     else:
-    #         print("No person detected")
-    # except RuntimeError as e:
-    #     print(f"RuntimeError: {e}")
